@@ -1,0 +1,35 @@
+// use prisma-8
+// Contract inferred from the live database schema. Edit as needed, then run `prisma contract emit`.
+
+capabilities {
+  +postgres18
+  +postgresDriver
+}
+
+model Users {
+  id        Uuid                   @id(map: "users_pkey") @default(sql`gen_random_uuid()`)
+  name      String
+  email     String                 @unique(map: "users_email_key")
+  createdAt DateTime(precision: 6) @default(now()) @map("created_at")
+  tasks     Tasks[]
+
+  @@check(expression: sql`(length(TRIM(BOTH FROM email)) > 0)`, map: "users_email_check")
+  @@check(expression: sql`(length(TRIM(BOTH FROM name)) > 0)`, map: "users_name_check")
+  @@map("users")
+}
+
+model Tasks {
+  id          Uuid                   @id(map: "tasks_pkey") @default(sql`gen_random_uuid()`)
+  title       String
+  description String?
+  status      String                 @default("todo")
+  priority    String?
+  createdAt   DateTime(precision: 6) @default(now()) @map("created_at")
+  userId      Uuid                   @map("user_id")
+  user        Users                  @relation(fields: [userId], references: [id], onDelete: Cascade, map: "tasks_user_id_fkey")
+
+  @@index([userId], map: "tasks_user_id_idx")
+  @@check(expression: sql`(status = ANY (ARRAY['todo'::text, 'in-progress'::text, 'done'::text]))`, map: "tasks_status_check")
+  @@check(expression: sql`(length(TRIM(BOTH FROM title)) > 0)`, map: "tasks_title_check")
+  @@map("tasks")
+}

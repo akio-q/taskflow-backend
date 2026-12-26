@@ -1,17 +1,9 @@
 import type { Request, Response } from "express";
+import { or } from "@prisma/orm-postgres/orm-client";
 import type { Task } from "../types/task.js";
 import { isTaskStatus, type TaskStatus } from "../types/task.js";
 import { AppError } from "../middlewares/errorHandler.js";
-import { pool } from "../db.js";
-
-interface TaskRow {
-  id: string;
-  user_id: string;
-  title: string;
-  description: string | null;
-  status: TaskStatus;
-  created_at: Date;
-}
+import { db } from "../prisma/db.js";
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -24,14 +16,43 @@ function isUuid(value: string): boolean {
   return UUID_REGEX.test(value);
 }
 
-function mapTaskRow(row: TaskRow): Task {
+function getSqlState(err: unknown): string | undefined {
+  if (typeof err !== "object" || err === null) {
+    return undefined;
+  }
+
+  if ("sqlState" in err && typeof err.sqlState === "string") {
+    return err.sqlState;
+  }
+
+  if (
+    "cause" in err &&
+    typeof err.cause === "object" &&
+    err.cause !== null &&
+    "sqlState" in err.cause &&
+    typeof err.cause.sqlState === "string"
+  ) {
+    return err.cause.sqlState;
+  }
+
+  return undefined;
+}
+
+function mapTask(row: {
+  id: string;
+  userId: string;
+  title: string;
+  description: string | null;
+  status: string;
+  createdAt: Date;
+}): Task {
   return {
     id: row.id,
-    userId: row.user_id,
+    userId: row.userId,
     title: row.title,
     ...(row.description !== null && { description: row.description }),
-    status: row.status,
-    createdAt: row.created_at.getTime(),
+    status: row.status as TaskStatus,
+    createdAt: row.createdAt.getTime(),
   };
 }
 
@@ -40,49 +61,38 @@ export async function getTasks(
   res: Response<Task[]>,
 ): Promise<void> {
   const { status, search, userId } = req.query;
-  const values: string[] = [];
-  const conditions: string[] = [];
+
+  let query = db.orm.public.Tasks;
 
   if (userId !== undefined) {
     if (typeof userId !== "string" || !isUuid(userId)) {
       throw new AppError(400, "Invalid userId filter");
     }
-
-    values.push(userId);
-    conditions.push(`user_id = $${values.length}`);
+    query = query.where({ userId });
   }
 
   if (status !== undefined) {
     if (!isTaskStatus(status)) {
       throw new AppError(400, "Invalid status filter");
     }
-
-    values.push(status);
-    conditions.push(`status = $${values.length}`);
+    query = query.where({ status });
   }
 
   if (search !== undefined) {
     if (typeof search !== "string") {
       throw new AppError(400, "Invalid search query");
     }
-
     const normalizedSearch = search.trim();
     if (normalizedSearch) {
-      values.push(`%${normalizedSearch}%`);
-      const param = `$${values.length}`;
-      conditions.push(`(title ILIKE ${param} OR description ILIKE ${param})`);
+      const pattern = `%${normalizedSearch}%`;
+      query = query.where((t) =>
+        or(t.title.ilike(pattern), t.description.ilike(pattern)),
+      );
     }
   }
 
-  const whereClause =
-    conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-
-  const result = await pool.query<TaskRow>(
-    `SELECT * FROM tasks ${whereClause} ORDER BY created_at DESC`,
-    values,
-  );
-
-  res.json(result.rows.map(mapTaskRow));
+  const tasks = await query.orderBy((t) => t.createdAt.desc()).all();
+  res.json(tasks.map(mapTask));
 }
 
 export async function getTaskById(
@@ -94,17 +104,12 @@ export async function getTaskById(
     throw new AppError(400, "Invalid task id");
   }
 
-  const result = await pool.query<TaskRow>(
-    "SELECT * FROM tasks WHERE id = $1",
-    [id],
-  );
-
-  const task = result.rows[0];
+  const task = await db.orm.public.Tasks.where({ id }).first();
   if (!task) {
     throw new AppError(404, "Task not found");
   }
 
-  res.json(mapTaskRow(task));
+  res.json(mapTask(task));
 }
 
 export async function createTask(
@@ -127,31 +132,18 @@ export async function createTask(
     throw new AppError(400, "Description must be a string");
   }
 
-  const trimmedTitle = title.trim();
-  const trimmedDescription = description?.trim() || null;
-
   try {
-    const result = await pool.query<TaskRow>(
-      "INSERT INTO tasks (title, description, user_id) VALUES ($1, $2, $3) RETURNING *",
-      [trimmedTitle, trimmedDescription, userId],
-    );
+    const createdTask = await db.orm.public.Tasks.create({
+      title: title.trim(),
+      description: description?.trim() || null,
+      userId,
+    });
 
-    const createdTask = result.rows[0];
-    if (!createdTask) {
-      throw new AppError(500, "Failed to create task");
-    }
-
-    res.status(201).json(mapTaskRow(createdTask));
-  } catch (err) {
-    if (
-      typeof err === "object" &&
-      err !== null &&
-      "code" in err &&
-      err.code === "23503"
-    ) {
+    res.status(201).json(mapTask(createdTask));
+  } catch (err: unknown) {
+    if (getSqlState(err) === "23503") {
       throw new AppError(404, "User not found");
     }
-
     throw err;
   }
 }
@@ -179,46 +171,39 @@ export async function updateTask(
     throw new AppError(400, "At least one field must be provided");
   }
 
-  const updates: string[] = [];
-  const values: (string | null)[] = [];
+  const data: {
+    title?: string;
+    description?: string | null;
+    status?: TaskStatus;
+  } = {};
 
   if (title !== undefined) {
     if (typeof title !== "string" || !title.trim()) {
       throw new AppError(400, "Title must be a non-empty string");
     }
-    values.push(title.trim());
-    updates.push(`title = $${values.length}`);
+    data.title = title.trim();
   }
 
   if (description !== undefined) {
     if (typeof description !== "string") {
       throw new AppError(400, "Description must be a string");
     }
-
-    values.push(description.trim() || null);
-    updates.push(`description = $${values.length}`);
+    data.description = description.trim() || null;
   }
 
   if (status !== undefined) {
     if (!isTaskStatus(status)) {
       throw new AppError(400, "Invalid status");
     }
-
-    values.push(status);
-    updates.push(`status = $${values.length}`);
+    data.status = status;
   }
 
-  const result = await pool.query<TaskRow>(
-    `UPDATE tasks SET ${updates.join(", ")} WHERE id = $${values.length + 1} RETURNING *`,
-    [...values, id],
-  );
-
-  const updatedTask = result.rows[0];
+  const updatedTask = await db.orm.public.Tasks.where({ id }).updateFirst(data);
   if (!updatedTask) {
     throw new AppError(404, "Task not found");
   }
 
-  res.json(mapTaskRow(updatedTask));
+  res.json(mapTask(updatedTask));
 }
 
 export async function deleteTask(
@@ -230,9 +215,8 @@ export async function deleteTask(
     throw new AppError(400, "Invalid task id");
   }
 
-  const result = await pool.query("DELETE FROM tasks WHERE id = $1", [id]);
-
-  if (result.rowCount === 0) {
+  const deletedTask = await db.orm.public.Tasks.where({ id }).deleteFirst();
+  if (!deletedTask) {
     throw new AppError(404, "Task not found");
   }
 
