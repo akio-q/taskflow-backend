@@ -6,8 +6,10 @@ import {
   getTasks,
   updateTask,
 } from "../controllers/task.controller.js";
+import { requireAuth } from "../middlewares/requireAuth.js";
 
 const router = Router();
+router.use(requireAuth);
 
 router.get("/", getTasks);
 router.get("/:id", getTaskById);
